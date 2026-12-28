@@ -1,0 +1,10 @@
+{
+  "name": "never-twice",
+  "version": "0.1.0",
+  "description": "Claude never makes the same shell mistake twice: it remembers the command that failed, the error, and what worked instead.",
+  "author": { "name": "Mohamed Gabr" },
+  "homepage": "https://github.com/mgabr55/never-twice",
+  "repository": "https://github.com/mgabr55/never-twice",
+  "license": "PolyForm-Shield-1.0.0",
+  "keywords": ["claude-code", "hooks", "memory", "shell", "mistakes"]
+}
