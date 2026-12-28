@@ -11,6 +11,18 @@ This worked instead:
 git log --oneline -5
 ```
 
+## New in 0.2: parts that fail quietly in zsh
+
+zsh does not run a part of a command when an unquoted `*`, `?` or `[` matches no file, as in `grep --include=*.ts`. The other parts still run, and the command as a whole can look fine. never-twice now tells Claude at once that a part did not run, and stops the next unquoted `--include=` before it runs:
+
+```
+never-twice: zsh refused an unquoted --include= before, so this command was not run.
+With quotes:
+grep -rn '--include=*.go' func .
+```
+
+It was built from a [report by a Mac user](https://github.com/anthropics/claude-code/issues/121103). I tried it with made-up zsh messages in real Claude Code chats on Windows, not yet on a Mac.
+
 ## What it does not do
 
 - It does not learn from failing tests, build errors or a search without a match. Those are normal work.
@@ -41,7 +53,7 @@ Everything stays on your computer, in the plugin's own store. The plugin makes n
 - When the error names the wrong word (an option, a subcommand or a program), every command with that mistake is recognised, in every project. For anything else, such as a wrong path, only the same command in the same folder is.
 - It recognises English error messages.
 - It needs a recent Claude Code: the install line above works in 2.1.275 or later. Tried on Windows 11 only.
-- It is version 0.1 and young. If it stops something it should not, send the same command once more, or type `/never-twice clear`.
+- It is version 0.2 and young. If it stops something it should not, send the same command once more, or type `/never-twice clear`.
 
 ## Questions and mistakes
 

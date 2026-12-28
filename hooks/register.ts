@@ -1,4 +1,5 @@
 import type { EngineInterface, Register } from 'claude-code'
+import { bareGlobs, missedPart, optionOf, quoteFirst, refusedGlobs } from './globs'
 import { MAX_LESSONS, badWord, isAbout, isRepair, lessonFor, message, mistakeIn, normal, page, short, withoutSecrets, type Lesson } from './lessons'
 
 const COMMAND = 'never-twice'
@@ -26,18 +27,31 @@ async function stoppedSoFar($: EngineInterface): Promise<number> {
   return Number((await $.store.get('stopped')) ?? 0)
 }
 
+// The options that zsh refused without quotes, like "--include=".
+async function globOptions($: EngineInterface): Promise<string[]> {
+  const held = await $.store.get('globs')
+
+  return Array.isArray(held) ? (held as string[]) : []
+}
+
 // One write after the other, so two tool calls at once lose nothing.
-async function change($: EngineInterface, edit: (lessons: Lesson[]) => Lesson[]): Promise<void> {
+async function oneByOne(write: () => Promise<unknown>): Promise<void> {
   const before = line
   let release = () => {}
   line = new Promise<void>(resolve => (release = resolve))
   try {
     await before
-    await $.store.set('lessons', edit(await read($)).slice(-MAX_LESSONS))
+    await write()
   } finally {
     release()
   }
 }
+
+const change = ($: EngineInterface, edit: (lessons: Lesson[]) => Lesson[]): Promise<void> =>
+  oneByOne(async () => $.store.set('lessons', edit(await read($)).slice(-MAX_LESSONS)))
+
+const countStop = ($: EngineInterface): Promise<void> =>
+  oneByOne(async () => $.store.set('stopped', (await stoppedSoFar($)) + 1))
 
 // The key is a fingerprint: the full command text is never kept, only a cleaned one.
 async function fingerprint(tool: string, command: string): Promise<string> {
@@ -56,13 +70,24 @@ function wait(agentId: string | undefined, one: Open): void {
 async function check($: EngineInterface, call: Call): Promise<string | undefined> {
   const command = normal(call.command)
   const id = await fingerprint(call.tool, command)
+  const refused = await globOptions($)
+  const bare = bareGlobs(call.command).filter(word => refused.includes(optionOf(word) ?? ''))
+  if (call.tool === 'Bash' && bare.length > 0) {
+    if (allowed.delete(id)) return undefined
+
+    allowed.add(id)
+    await countStop($)
+
+    return quoteFirst(call.command, bare)
+  }
+
   const known = lessonFor(await read($), id, call.tool, command)
   if (known === undefined || (known.right === undefined && known.fails < 2)) return undefined
   if (allowed.delete(id)) return undefined
 
   allowed.add(id)
   await change($, all => all.map(one => (one.id === known.id ? { ...one, stopped: one.stopped + 1 } : one)))
-  await $.store.set('stopped', (await stoppedSoFar($)) + 1)
+  await countStop($)
   // The command that comes next may be the repair, so keep waiting for it.
   if (known.right === undefined) wait(call.agentId, { id: known.id, command, left: PATIENCE })
 
@@ -120,6 +145,26 @@ async function learn($: EngineInterface, call: Call, ran: Ran): Promise<void> {
   )
 }
 
+// Options that zsh refuses are remembered, and forgotten when zsh takes them.
+// The answer is a note for Claude when a part was refused although the command as a whole ended well.
+async function quietFailure($: EngineInterface, command: string, ran: Ran): Promise<string | undefined> {
+  if (ran.deny !== undefined) return undefined
+
+  const options = (words: readonly string[]): string[] => words.map(optionOf).filter(option => option !== undefined)
+  const words = refusedGlobs(command, ran.text ?? '')
+  const refused = options(words)
+  const known = await globOptions($)
+  const taken = options(bareGlobs(command)).filter(option => known.includes(option) && !refused.includes(option))
+  if (taken.length > 0 || refused.some(option => !known.includes(option))) {
+    await oneByOne(async () => {
+      const all = new Set([...(await globOptions($)), ...refused])
+      await $.store.set('globs', [...all].filter(option => !taken.includes(option)))
+    })
+  }
+
+  return words.length > 0 && ran.isError !== true ? missedPart(words) : undefined
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     folder = e.cwd
@@ -132,13 +177,14 @@ export const register: Register = on => {
     if (e.args.trim() === 'clear') {
       await $.store.delete('lessons')
       await $.store.delete('stopped')
+      await $.store.delete('globs')
       open.clear()
       allowed.clear()
 
       return { text: 'never-twice: everything forgotten.' }
     }
 
-    return { text: page(await read($), await stoppedSoFar($)) }
+    return { text: page(await read($), await stoppedSoFar($), await globOptions($)) }
   })
 
   // If anything in here fails, the command simply runs as it would without the plugin.
@@ -148,8 +194,10 @@ export const register: Register = on => {
 
     const ran = await next(e)
     await learn($, e, ran)
+    const missed = await quietFailure($, e.command, ran)
+    if (missed === undefined || ran.deny !== undefined || ran.isError === true) return ran
 
-    return ran
+    return { ...ran, context: [...(ran.context ?? []), missed] }
   }).catch(($, e, next) => next(e))
 
   on('tool.call', { tool: 'PowerShell' }, async ($, e, next) => {

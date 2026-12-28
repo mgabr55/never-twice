@@ -117,8 +117,8 @@ export const message = (lesson: Lesson): string =>
     'If the cause is gone now, send the same command once more and it runs.',
   ].join('\n')
 
-export const page = (lessons: readonly Lesson[], stopped: number): string => {
-  if (lessons.length === 0 && stopped === 0) return 'never-twice: nothing learned yet.'
+export const page = (lessons: readonly Lesson[], stopped: number, globs: readonly string[] = []): string => {
+  if (lessons.length === 0 && stopped === 0 && globs.length === 0) return 'never-twice: nothing learned yet.'
 
   const head = `never-twice: ${lessons.length} lesson${lessons.length === 1 ? '' : 's'}, ${stopped} repeated mistake${stopped === 1 ? '' : 's'} stopped.`
   const rows = lessons.slice(-15).reverse().map(lesson =>
@@ -128,6 +128,8 @@ export const page = (lessons: readonly Lesson[], stopped: number): string => {
       `  right: ${lesson.right === undefined ? 'not known yet' : short(lesson.right.replace(/\n/g, ' '), 120)}`,
     ].join('\n'),
   )
+
+  if (globs.length > 0) rows.push(`- zsh needs quotes around: ${globs.join(' ')}`)
 
   return [head, ...rows, 'Clear all: /never-twice clear'].join('\n')
 }
