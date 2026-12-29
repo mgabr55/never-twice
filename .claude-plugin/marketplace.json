@@ -1,5 +1,6 @@
 {
   "name": "never-twice",
+  "description": "Claude never makes the same shell mistake twice.",
   "owner": { "name": "Mohamed Gabr" },
   "plugins": [
     { "name": "never-twice", "source": "./", "description": "Claude never makes the same shell mistake twice." }

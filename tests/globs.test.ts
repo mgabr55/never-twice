@@ -98,7 +98,7 @@ describe('a part that failed quietly', () => {
     expect((await bash($, 'ls *.ts')).context).toBe(undefined)
     await bash($, BARE)
     expect(await list($)).toContain('--include=')
-    await $.command.run({ command: 'never-twice', args: 'clear' })
+    await ($ as any).command.run({ command: 'never-twice', args: 'clear' })
     expect(await list($)).toContain('nothing learned yet')
   })
 })
