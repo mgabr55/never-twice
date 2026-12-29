@@ -1,3 +1,5 @@
+<img src="pictures/logo.png" alt="A teal owl with yellow eyes, holding a page" width="150">
+
 # never-twice
 
 Claude never makes the same shell mistake twice.
