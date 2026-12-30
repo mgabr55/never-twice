@@ -13,10 +13,21 @@ Error then:
 > fatal: unrecognized argument: --onelin
 This worked instead:
 > git log --oneline -5
-If the cause is gone now, send the same command once more and it runs.
+Write your command again without "--onelin", the way the working one does it.
+Only if you know that the cause is gone: the same command sent once more runs.
 ```
 
 Since 0.2.2 the saved error and command are quoted like this, because an error message can contain any text. This makes it clear to Claude which words are only saved text. It cannot promise that Claude never follows such text.
+
+## New in 0.2.3: fewer mistakes get through
+
+- A known mistake is now found anywhere in a longer line, such as `cd app && ls && git log --onelin`. Before, only the first program counted.
+- Several Claude Code sessions can learn at the same moment. Before, one could lose what the other had just learned.
+- After the repaired command ran, the same mistake is stopped again. Before, it could get through once.
+- A command that only asks for help, or does something else, is no longer kept as "what worked instead".
+- A mistake in a line that ends with `; echo $?` is learned too.
+
+I tried it in pairs of real chats on one Windows computer: one chat learned a made-up mistake, and a second one was asked for the same command. At the first try, 0.2.2 stopped 8 of 15 wrong commands (16 pairs) and 0.2.3 stopped 20 of 20 (24 pairs). I also replayed 52,342 commands from my own old chats: 0.2.3 would not have stopped any of them wrongly because of a wrong word it knew.
 
 ## New in 0.2: parts that fail quietly in zsh
 
@@ -59,7 +70,7 @@ Everything stays on your computer, in the plugin's own store. The plugin makes n
 - It covers the Bash and PowerShell tools.
 - When the error names the wrong word (an option, a subcommand or a program), every command with that mistake is recognised, in every project. For anything else, such as a wrong path, only the same command in the same folder is.
 - It recognises English error messages.
-- It needs a recent Claude Code: the install line above works in 2.1.275 or later. Tried on Windows 11 only.
+- It needs a recent Claude Code: the install line above works in 2.1.275 or later. Version 0.2.3 is tried with 2.1.332, on Windows 11 only.
 - It is version 0.2 and young. If it stops something it should not, send the same command once more, or type `/never-twice clear`.
 
 ## Questions and mistakes

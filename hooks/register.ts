@@ -1,6 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 import { bareGlobs, missedPart, optionOf, quoteFirst, refusedGlobs } from './globs'
-import { MAX_LESSONS, badWord, isAbout, isRepair, lessonFor, message, mistakeIn, normal, page, short, withoutSecrets, type Lesson } from './lessons'
+import { LESSON, MAX_LESSONS, asksAfter, isAbout, keyOf, lessonFor, mayBeAbout, message, mistakeIn, normal, page, renewed, repairOf, short, withoutSecrets, type Failed, type Lesson } from './lessons'
+import { hidesErrors, hidesItsEnd } from './shell'
 
 const COMMAND = 'never-twice'
 // How many later commands may still be the repair of a failed one.
@@ -8,19 +9,31 @@ const PATIENCE = 6
 
 type Call = { tool: string; command: string; agentId?: string }
 type Ran = { deny?: string; isError?: boolean; text?: string }
-type Open = { id: string; command: string; left: number }
+type Open = Failed & { id: string; left: number }
+
+const GLOB = 'glob '
 
 let folder = ''
 let line: Promise<unknown> = Promise.resolve()
 // Failed commands that still wait for a repair, per conversation.
 const open = new Map<string, Open[]>()
-// Commands already stopped once: the next try runs.
-const allowed = new Set<string>()
+// Commands already stopped once, with their lesson: the next try runs.
+const allowed = new Map<string, string>()
 
-async function read($: EngineInterface): Promise<Lesson[]> {
-  const held = await $.store.get('lessons')
+// Every lesson has a key of its own. Several sessions write to this store at the same time, and with one list
+// for all lessons the slower session would write over what the faster one had just learned.
+async function read($: EngineInterface, isWanted: (key: string) => boolean = () => true): Promise<Lesson[]> {
+  const keys = (await $.store.keys()).filter(key => key.startsWith(LESSON) && isWanted(key))
+  const held = await Promise.all(keys.map(key => $.store.get(key)))
 
-  return Array.isArray(held) ? (held as Lesson[]) : []
+  return held.filter((one): one is Lesson => typeof one === 'object' && one !== null && 'wrong' in one)
+}
+
+const readAbout = ($: EngineInterface, id: string, tool: string, command: string): Promise<Lesson[]> => read($, mayBeAbout(id, tool, command))
+
+async function keep($: EngineInterface, lesson: Lesson, old?: Lesson): Promise<void> {
+  await $.store.set(keyOf(lesson), lesson)
+  if (old !== undefined && keyOf(old) !== keyOf(lesson)) await $.store.delete(keyOf(old))
 }
 
 async function stoppedSoFar($: EngineInterface): Promise<number> {
@@ -29,26 +42,36 @@ async function stoppedSoFar($: EngineInterface): Promise<number> {
 
 // The options that zsh refused without quotes, like "--include=".
 async function globOptions($: EngineInterface): Promise<string[]> {
-  const held = await $.store.get('globs')
+  return (await $.store.keys()).filter(key => key.startsWith(GLOB)).map(key => key.slice(GLOB.length))
+}
 
-  return Array.isArray(held) ? (held as string[]) : []
+// Up to 0.2.2 all lessons were one list, and all options another.
+async function moveOldLists($: EngineInterface): Promise<void> {
+  const lessons = await $.store.get('lessons')
+  if (Array.isArray(lessons)) {
+    for (const lesson of (lessons as Lesson[]).map(renewed)) await $.store.set(keyOf(lesson), lesson)
+    await $.store.delete('lessons')
+  }
+  const globs = await $.store.get('globs')
+  if (Array.isArray(globs)) {
+    for (const option of globs as string[]) await $.store.set(GLOB + option, true)
+    await $.store.delete('globs')
+  }
 }
 
 // One write after the other, so two tool calls at once lose nothing.
-async function oneByOne(write: () => Promise<unknown>): Promise<void> {
+async function oneByOne<T>(write: () => Promise<T>): Promise<T> {
   const before = line
   let release = () => {}
   line = new Promise<void>(resolve => (release = resolve))
   try {
     await before
-    await write()
+
+    return await write()
   } finally {
     release()
   }
 }
-
-const change = ($: EngineInterface, edit: (lessons: Lesson[]) => Lesson[]): Promise<void> =>
-  oneByOne(async () => $.store.set('lessons', edit(await read($)).slice(-MAX_LESSONS)))
 
 const countStop = ($: EngineInterface): Promise<void> =>
   oneByOne(async () => $.store.set('stopped', (await stoppedSoFar($)) + 1))
@@ -75,21 +98,21 @@ async function check($: EngineInterface, call: Call): Promise<string | undefined
   if (call.tool === 'Bash' && bare.length > 0) {
     if (allowed.delete(id)) return undefined
 
-    allowed.add(id)
+    allowed.set(id, '')
     await countStop($)
 
     return quoteFirst(call.command, bare)
   }
 
-  const known = lessonFor(await read($), id, call.tool, command)
-  if (known === undefined || (known.right === undefined && known.fails < 2)) return undefined
+  const known = lessonFor(await readAbout($, id, call.tool, command), id, call.tool, command)
+  if (known === undefined || (known.right === undefined && known.fails < 2) || asksAfter(known, command)) return undefined
   if (allowed.delete(id)) return undefined
 
-  allowed.add(id)
-  await change($, all => all.map(one => (one.id === known.id ? { ...one, stopped: one.stopped + 1 } : one)))
+  allowed.set(id, known.id)
+  await oneByOne(() => keep($, { ...known, stopped: known.stopped + 1 }))
   await countStop($)
-  // The command that comes next may be the repair, so keep waiting for it.
-  if (known.right === undefined) wait(call.agentId, { id: known.id, command, left: PATIENCE })
+  // The command that comes next may be the repair, so wait for it.
+  wait(call.agentId, { id: known.id, command, bad: known.bad, program: known.program, left: PATIENCE })
 
   return message(known)
 }
@@ -102,47 +125,53 @@ async function learn($: EngineInterface, call: Call, ran: Ran): Promise<void> {
   const id = await fingerprint(call.tool, command)
   const loop = call.agentId ?? ''
   const waiting = open.get(loop) ?? []
+  const mistake = mistakeIn(command, call.tool, ran.text ?? '')
 
-  if (ran.isError === true) {
-    const error = mistakeIn(ran.text ?? '')
-    if (error === undefined) return
+  // A command that hides its end code is a mistake only when the error names a word of it.
+  if (ran.isError === true || (mistake?.bad !== undefined && hidesItsEnd(command))) {
+    if (mistake === undefined) return
 
-    let kept = id
-    await change($, all => {
-      const old = lessonFor(all, id, call.tool, command)
+    const kept = await oneByOne(async () => {
+      const old = lessonFor(await readAbout($, id, call.tool, command), id, call.tool, command)
       const lesson: Lesson = {
         id: old?.id ?? id,
         tool: call.tool,
         folder,
         wrong: short(withoutSecrets(command), 1000),
-        error: short(withoutSecrets(error), 300),
-        bad: badWord(command, error),
+        error: short(withoutSecrets(mistake.error), 300),
+        bad: mistake.bad,
+        program: mistake.program,
         right: old?.right,
         fails: (old?.fails ?? 0) + 1,
         stopped: old?.stopped ?? 0,
       }
-      kept = lesson.id
+      await keep($, lesson, old)
+      const keys = (await $.store.keys()).filter(key => key.startsWith(LESSON))
+      for (const key of keys.slice(0, Math.max(0, keys.length - MAX_LESSONS))) await $.store.delete(key)
 
-      return [...all.filter(one => one.id !== lesson.id), lesson]
+      return lesson.id
     })
-    wait(call.agentId, { id: kept, command, left: PATIENCE })
+    wait(call.agentId, { id: kept, command, bad: mistake.bad, program: mistake.program, left: PATIENCE })
 
     return
   }
 
+  // It ended well, but the output still shows the mistake: nothing was repaired.
+  if (mistake?.bad !== undefined) return
+
   // It works: the newest failed command it repairs gets its answer, and a lesson about this very command is dropped.
-  const repaired = [...waiting].reverse().find(one => isRepair(one.command, command))
+  const repaired = [...waiting].reverse().find(one => repairOf(one, command, call.tool) !== undefined)
+  const right = repaired === undefined ? undefined : repairOf(repaired, command, call.tool)
   const left = waiting.filter(one => one.id !== id && one !== repaired).map(one => ({ ...one, left: one.left - 1 }))
   open.set(loop, left.filter(one => one.left > 0))
+  for (const [other, lesson] of allowed) if (lesson === repaired?.id) allowed.delete(other)
 
-  const isKnown = (await read($)).some(one => isAbout(one, id, call.tool, command))
-  if (!isKnown && repaired === undefined) return
-
-  await change($, all =>
-    all
-      .filter(one => !isAbout(one, id, call.tool, command))
-      .map(one => (one.id === repaired?.id ? { ...one, right: short(withoutSecrets(command), 1000) } : one)),
-  )
+  await oneByOne(async () => {
+    if (repaired !== undefined && right !== undefined)
+      for (const lesson of await read($, key => key.includes(repaired.id))) await keep($, { ...lesson, right: short(withoutSecrets(right), 1000) })
+    if (hidesErrors(command)) return
+    for (const lesson of await readAbout($, id, call.tool, command)) if (isAbout(lesson, id, call.tool, command)) await $.store.delete(keyOf(lesson))
+  })
 }
 
 // Options that zsh refuses are remembered, and forgotten when zsh takes them.
@@ -157,8 +186,8 @@ async function quietFailure($: EngineInterface, command: string, ran: Ran): Prom
   const taken = options(bareGlobs(command)).filter(option => known.includes(option) && !refused.includes(option))
   if (taken.length > 0 || refused.some(option => !known.includes(option))) {
     await oneByOne(async () => {
-      const all = new Set([...(await globOptions($)), ...refused])
-      await $.store.set('globs', [...all].filter(option => !taken.includes(option)))
+      for (const option of refused) await $.store.set(GLOB + option, true)
+      for (const option of taken) await $.store.delete(GLOB + option)
     })
   }
 
@@ -169,15 +198,14 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     folder = e.cwd
     await $.command.register({ name: COMMAND, description: 'Shows the shell mistakes Claude has learned from.', argumentHint: '[clear]' })
+    await moveOldLists($).catch(() => undefined)
 
     return next(e)
   })
 
   on('command.run', { command: COMMAND }, async ($, e) => {
     if (e.args.trim() === 'clear') {
-      await $.store.delete('lessons')
-      await $.store.delete('stopped')
-      await $.store.delete('globs')
+      for (const key of await $.store.keys()) await $.store.delete(key)
       open.clear()
       allowed.clear()
 
@@ -187,26 +215,28 @@ export const register: Register = on => {
     return { text: page(await read($), await stoppedSoFar($), await globOptions($)) }
   })
 
-  // If anything in here fails, the command simply runs as it would without the plugin.
+  // If anything in here fails, the command runs as it would without the plugin, and never twice.
+  const quietly = async <T>(work: Promise<T>): Promise<T | undefined> => work.catch(() => undefined)
+
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    const reason = await check($, e)
+    const reason = await quietly(check($, e))
     if (reason !== undefined) return { deny: reason }
 
     const ran = await next(e)
-    await learn($, e, ran)
-    const missed = await quietFailure($, e.command, ran)
+    await quietly(learn($, e, ran))
+    const missed = await quietly(quietFailure($, e.command, ran))
     if (missed === undefined || ran.deny !== undefined || ran.isError === true) return ran
 
     return { ...ran, context: [...(ran.context ?? []), missed] }
-  }).catch(($, e, next) => next(e))
+  })
 
   on('tool.call', { tool: 'PowerShell' }, async ($, e, next) => {
-    const reason = await check($, e)
+    const reason = await quietly(check($, e))
     if (reason !== undefined) return { deny: reason }
 
     const ran = await next(e)
-    await learn($, e, ran)
+    await quietly(learn($, e, ran))
 
     return ran
-  }).catch(($, e, next) => next(e))
+  })
 }
